@@ -3,9 +3,8 @@ use clap::Parser;
 use colored::*;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
-use regex::Regex;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Command;
 
@@ -126,94 +125,50 @@ fn get_pid_by_name(name: &str) -> Result<u32> {
 }
 
 fn dump_so(pid: u32, target_so: &str, arch: &str, use_sofixer: bool) -> Result<()> {
-    // 1. 获取 solist 偏移
-    let linker_name = if arch == "arm64" {
-        "linker64"
-    } else {
-        "linker"
-    };
-
-    log_info("Parsing linker symbols...");
-    let solist_offset = get_solist_offset(linker_name)?;
-    log_info(&format!("solist offset: 0x{:x}", solist_offset));
-
-    // 2. 获取 linker 基址
-    let linker_base = get_module_base(pid, linker_name)?;
-    log_info(&format!("linker base: 0x{:x}", linker_base));
-
-    let solist_addr = linker_base + solist_offset;
-    log_info(&format!("solist address: 0x{:x}", solist_addr));
-
-    // 3. 获取目标 SO 的内存范围
+    // 1. 获取目标 SO 的内存范围
     let (target_base, target_end) = get_module_range(pid, target_so)?;
-    let target_size = target_end - target_base;
+    let maps_size = target_end - target_base;
     log_info(&format!(
-        "Target SO: base=0x{:x}, end=0x{:x}, size={}",
-        target_base, target_end, target_size
+        "Target SO: base=0x{:x}, end=0x{:x}, maps size={}",
+        target_base, target_end, maps_size
     ));
 
-    // 4. 读取 solist 头指针
-    let solist_head = read_ptr(pid, solist_addr, arch)?;
-    log_info(&format!("solist head: 0x{:x}", solist_head));
-
-    // 5. 遍历 soinfo 链表
-    let ptr_size = if arch == "arm64" { 8 } else { 4 };
-    let off_next = 0x28usize;
-
-    // 读取第一个 soinfo
-    let first_soinfo = read_bytes(pid, solist_head, 256)?;
-    let soinfo_next = if arch == "arm64" {
-        u64::from_le_bytes(first_soinfo[off_next..off_next + 8].try_into()?)
-    } else {
-        u32::from_le_bytes(first_soinfo[off_next..off_next + 4].try_into()?) as u64
-    };
-
-    log_info(&format!("First soinfo next: 0x{:x}", soinfo_next));
-
-    // 读取大块 soinfo 数据用于搜索
-    let soinfo_data = read_bytes(pid, soinfo_next, 256 * 1024)?;
-
-    // 搜索目标基址
-    let target_pattern = target_base.to_le_bytes();
-    let mut soinfo_size = 0u64;
-
-    for i in 0..soinfo_data.len() - ptr_size {
-        if &soinfo_data[i..i + ptr_size] == &target_pattern[..ptr_size] {
-            let offset = i + ptr_size;
-            if offset + ptr_size <= soinfo_data.len() {
-                soinfo_size = if arch == "arm64" {
-                    u64::from_le_bytes(soinfo_data[offset..offset + 8].try_into()?)
-                } else {
-                    u32::from_le_bytes(soinfo_data[offset..offset + 4].try_into()?) as u64
-                };
-                log_info(&format!("Found soinfo_size from linker: {}", soinfo_size));
-                break;
-            }
+    // 2. 优先从内存中的 ELF program headers 计算模块大小（版本无关）
+    let mut target_size = match get_module_size_from_phdr(pid, target_base, arch) {
+        Ok(sz) => {
+            log_info(&format!("Module size from phdr: {}", sz));
+            sz
         }
-    }
-
-    // 如果大小不合理，使用 maps 计算的大小
-    if soinfo_size == 0 || soinfo_size > target_size * 10 {
+        Err(e) => {
+            log_warn(&format!(
+                "phdr parse failed ({}), using maps span size",
+                e
+            ));
+            maps_size
+        }
+    };
+    // phdr 大小不应超出 maps 实际映射范围，否则 dump 时会读到未映射页
+    if target_size > maps_size {
         log_warn(&format!(
-            "soinfo_size ({}) invalid, using maps size ({})",
-            soinfo_size, target_size
+            "phdr size ({}) exceeds maps span ({}), clamping",
+            target_size, maps_size
         ));
-        soinfo_size = target_size;
+        target_size = maps_size;
     }
 
-    // 6. Dump 内存
+    // 3. Dump 内存
     log_info("Dumping memory...");
     let dump_path = format!("{}_dump.so", target_so.trim_end_matches(".so"));
-    dump_memory(pid, target_base, soinfo_size, &dump_path)?;
+    dump_memory(pid, target_base, target_size, &dump_path)?;
 
-    // 7. 修复 SO
+    // 4. 修复 SO
     log_info("Fixing SO...");
     let base_hex = format!("0x{:x}", target_base);
     let fixed_path = format!(
         "{}_{}_{}_{}.so",
         target_so.trim_end_matches(".so"),
         base_hex,
-        soinfo_size,
+        target_size,
         "fix"
     );
 
@@ -223,6 +178,9 @@ fn dump_so(pid: u32, target_so: &str, arch: &str, use_sofixer: bool) -> Result<(
         fix_with_fixso(arch, &dump_path, &base_hex, &fixed_path)?;
     }
 
+    // 5. 修复工具可能把 e_entry 写成绝对加载基址（DYN 文件应为相对地址），越界时归零
+    fix_entry_point(&fixed_path, target_size)?;
+
     log_success(&format!("Fixed SO saved to: {}", fixed_path));
 
     // 清理临时文件
@@ -231,35 +189,86 @@ fn dump_so(pid: u32, target_so: &str, arch: &str, use_sofixer: bool) -> Result<(
     Ok(())
 }
 
-fn get_solist_offset(linker_name: &str) -> Result<u64> {
-    let output = Command::new("readelf")
-        .args(&["-s", &format!("/system/bin/{}", linker_name)])
-        .output()
-        .context("Failed to execute readelf")?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let re = Regex::new(r"([0-9a-f]+)\s+\d+\s+OBJECT.*__dl__ZL6solist")?;
-
-    if let Some(cap) = re.captures(&stdout) {
-        let offset_str = &cap[1];
-        Ok(u64::from_str_radix(offset_str, 16)?)
+/// 读取目标模块内存中的 ELF header / program headers，返回所有 PT_LOAD 的 vaddr+memsz 最大值
+fn get_module_size_from_phdr(pid: u32, base: u64, arch: &str) -> Result<u64> {
+    let is64 = arch == "arm64";
+    let (ehdr_size, phoff_off, phentsize_off, phnum_off) = if is64 {
+        (64usize, 0x20usize, 0x36usize, 0x38usize)
     } else {
-        Err(anyhow!("Failed to find solist symbol in linker"))
+        (52usize, 0x1cusize, 0x2ausize, 0x2cusize)
+    };
+
+    let hdr = read_bytes(pid, base, ehdr_size)?;
+    if &hdr[0..4] != b"\x7fELF" {
+        return Err(anyhow!("invalid ELF magic at base 0x{:x}", base));
     }
+
+    let (phoff, phentsize, phnum) = if is64 {
+        (
+            u64::from_le_bytes(hdr[phoff_off..phoff_off + 8].try_into()?),
+            u16::from_le_bytes(hdr[phentsize_off..phentsize_off + 2].try_into()?) as u64,
+            u16::from_le_bytes(hdr[phnum_off..phnum_off + 2].try_into()?) as u64,
+        )
+    } else {
+        (
+            u32::from_le_bytes(hdr[phoff_off..phoff_off + 4].try_into()?) as u64,
+            u16::from_le_bytes(hdr[phentsize_off..phentsize_off + 2].try_into()?) as u64,
+            u16::from_le_bytes(hdr[phnum_off..phnum_off + 2].try_into()?) as u64,
+        )
+    };
+    if phnum == 0 || phnum > 128 || phentsize == 0 {
+        return Err(anyhow!("invalid phdr table (num={}, size={})", phnum, phentsize));
+    }
+
+    let phdr_size = if is64 { 56usize } else { 32usize };
+    let mut end: u64 = 0;
+    for i in 0..phnum {
+        let ph = read_bytes(pid, base + phoff + i * phentsize, phdr_size)?;
+        let p_type = u32::from_le_bytes(ph[0..4].try_into()?);
+        if p_type != 1 {
+            continue; // PT_LOAD
+        }
+        let (vaddr, memsz) = if is64 {
+            (
+                u64::from_le_bytes(ph[0x10..0x18].try_into()?),
+                u64::from_le_bytes(ph[0x28..0x30].try_into()?),
+            )
+        } else {
+            (
+                u32::from_le_bytes(ph[0x8..0xc].try_into()?) as u64,
+                u32::from_le_bytes(ph[0x14..0x18].try_into()?) as u64,
+            )
+        };
+        end = end.max(vaddr + memsz);
+    }
+
+    if end == 0 {
+        return Err(anyhow!("no PT_LOAD segment found"));
+    }
+    Ok(end)
 }
 
-fn get_module_base(pid: u32, module_name: &str) -> Result<u64> {
-    let maps = fs::read_to_string(format!("/proc/{}/maps", pid))?;
-    for line in maps.lines() {
-        if line.contains(module_name) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if let Some(addr_range) = parts.first() {
-                let base_str = addr_range.split('-').next().unwrap();
-                return Ok(u64::from_str_radix(base_str, 16)?);
-            }
-        }
+/// e_entry 是相对地址，超出镜像大小说明修复工具写入了绝对基址之类的无效值，归零
+fn fix_entry_point(path: &str, image_size: u64) -> Result<()> {
+    let mut f = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut hdr = [0u8; 64];
+    f.read_exact(&mut hdr)?;
+    if &hdr[0..4] != b"\x7fELF" {
+        return Ok(()); // 非 ELF，交给调用方已有的错误处理
     }
-    Err(anyhow!("Module {} not found in maps", module_name))
+    let is64 = hdr[4] == 2;
+    let entry_size = if is64 { 8usize } else { 4usize };
+    let entry = if is64 {
+        u64::from_le_bytes(hdr[0x18..0x20].try_into()?)
+    } else {
+        u32::from_le_bytes(hdr[0x18..0x1c].try_into()?) as u64
+    };
+    if entry != 0 && entry >= image_size {
+        f.seek(SeekFrom::Start(0x18))?;
+        f.write_all(&vec![0u8; entry_size])?;
+        log_info(&format!("Fixed invalid e_entry 0x{:x} -> 0", entry));
+    }
+    Ok(())
 }
 
 fn get_module_range(pid: u32, module_name: &str) -> Result<(u64, u64)> {
@@ -279,17 +288,6 @@ fn get_module_range(pid: u32, module_name: &str) -> Result<(u64, u64)> {
     Ok((u64::from_str_radix(base, 16)?, u64::from_str_radix(end, 16)?))
 }
 
-fn read_ptr(pid: u32, addr: u64, arch: &str) -> Result<u64> {
-    let size = if arch == "arm64" { 8 } else { 4 };
-    let data = read_bytes(pid, addr, size)?;
-    
-    if arch == "arm64" {
-        Ok(u64::from_le_bytes(data[..8].try_into()?))
-    } else {
-        Ok(u32::from_le_bytes(data[..4].try_into()?) as u64)
-    }
-}
-
 fn read_bytes(pid: u32, addr: u64, size: usize) -> Result<Vec<u8>> {
     let mut file = File::open(format!("/proc/{}/mem", pid))?;
     file.seek(SeekFrom::Start(addr))?;
@@ -305,16 +303,29 @@ fn dump_memory(pid: u32, base: u64, size: u64, output: &str) -> Result<()> {
     Ok(())
 }
 
+/// 按顺序查找修复工具：当前目录 -> 可执行文件所在目录 -> PATH
+fn find_tool(name: &str) -> String {
+    let local = format!("./{}", name);
+    if Path::new(&local).exists() {
+        return local;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // 覆盖 cargo 布局（target/release -> 仓库根）及工具与二进制同目录的部署方式
+            for anc in dir.ancestors().take(4) {
+                let p = anc.join(name);
+                if p.exists() {
+                    return p.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    name.to_string()
+}
+
 fn fix_with_fixso(arch: &str, dump_path: &str, base: &str, output: &str) -> Result<()> {
     let fixso_bin = if arch == "arm64" { "fixso64" } else { "fixso32" };
-    
-    // 检查当前目录是否有 fixso
-    let local_path = format!("./{}", fixso_bin);
-    let fixso_path = if Path::new(&local_path).exists() {
-        local_path
-    } else {
-        fixso_bin.to_string()
-    };
+    let fixso_path = find_tool(fixso_bin);
 
     let status = Command::new(&fixso_path)
         .args(&[dump_path, base, output])
@@ -334,14 +345,7 @@ fn fix_with_sofixer(arch: &str, dump_path: &str, base: &str, output: &str) -> Re
     } else {
         "SoFixer32"
     };
-
-    // 检查当前目录是否有 SoFixer
-    let local_path = format!("./{}", sofixer_bin);
-    let sofixer_path = if Path::new(&local_path).exists() {
-        local_path
-    } else {
-        sofixer_bin.to_string()
-    };
+    let sofixer_path = find_tool(sofixer_bin);
 
     let status = Command::new(&sofixer_path)
         .args(&["-m", base, "-s", dump_path, "-o", output])

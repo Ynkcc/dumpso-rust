@@ -59,8 +59,9 @@ dump_so_rs/
 
 ### 运行时依赖
 - **Root 权限**：必须以 root 身份运行
-- **readelf**：用于解析 linker 符号（Termux: `pkg install binutils`）
-- **修复工具**：`fixso` 或 `SoFixer`（二选一）
+- **修复工具**：`fixso` 或 `SoFixer`（二选一，仓库已内置）
+
+> 模块大小通过解析目标 SO 内存中的 ELF Program Headers（PT_LOAD）计算，不依赖 readelf/linker 符号，Android 各版本通用。
 
 ### 编译依赖
 ```toml
